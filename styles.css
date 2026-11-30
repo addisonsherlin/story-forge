@@ -90,7 +90,7 @@ a { color: var(--accent); }
   letter-spacing: 0.01em;
 }
 .brand span { color: var(--accent); font-style: italic; }
-.header-actions { display: flex; gap: 6px; }
+.header-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 
 .site-footer {
   text-align: center;
@@ -310,3 +310,69 @@ input.title-input:focus { outline: none; border-bottom-color: var(--accent); }
   font-size: 0.9rem;
   box-shadow: var(--shadow);
 }
+
+/* ---------- Homepage ---------- */
+
+.hero {
+  text-align: center;
+  max-width: 720px;
+  margin: 24px auto 40px;
+}
+.hero h1 { font-size: clamp(2rem, 5vw, 2.9rem); line-height: 1.15; margin: 8px 0 16px; }
+.eyebrow {
+  color: var(--accent);
+  font-size: 0.85rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin: 0;
+}
+.lede { font-size: 1.12rem; color: var(--ink-soft); margin: 0 0 24px; }
+
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  margin-bottom: 48px;
+}
+.feature h3 { margin: 0 0 6px; }
+.feature p { margin: 0; color: var(--ink-soft); }
+.feature:first-child { border-color: var(--accent); }
+
+.pricing h2 { text-align: center; }
+.price-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+  max-width: 640px;
+  margin: 0 auto 12px;
+}
+.price { display: flex; flex-direction: column; }
+.price h3 { margin: 0; }
+.price ul { padding-left: 18px; flex: 1; }
+.price .btn { text-align: center; }
+.price.featured { border: 2px solid var(--accent); }
+.amount { font-family: var(--serif); font-size: 2rem; margin: 4px 0; }
+.amount span { font-size: 1rem; color: var(--ink-soft); }
+
+/* ---------- Log in and account ---------- */
+
+.auth { max-width: 420px; margin: 24px auto; }
+.auth h1 { margin-top: 0; font-size: 1.7rem; }
+.auth .field input { width: 100%; }
+.form-error { color: #a33a2a; min-height: 1.2em; margin: 4px 0 10px; font-size: 0.95rem; }
+@media (prefers-color-scheme: dark) { .form-error { color: #f09a8a; } }
+
+/* ---------- Writing professor ---------- */
+
+.professor { margin-top: 28px; }
+.professor input { width: 100%; }
+.prof-output:not(:empty) {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.prof-reply p { margin: 0 0 10px; }
+.prof-reply ul { margin: 0 0 10px; padding-left: 20px; }
+.prof-thinking { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .prof-thinking { animation: none; } }

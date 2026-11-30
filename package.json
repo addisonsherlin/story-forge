@@ -1,0 +1,9 @@
+{
+  "name": "story-forge",
+  "private": true,
+  "description": "A place to keep, shape and organize your stories, with an AI writing professor.",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.0"
+  }
+}

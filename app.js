@@ -1,5 +1,5 @@
 /*
-  Story Forge — the whole app lives in this one file for now.
+  Story Forge — everything that runs in the browser. The server code is in /api.
 
   How it's organized:
     1. Constants   — story forms, statuses, and the narrative flow guide
@@ -51,31 +51,95 @@
     }
   ];
 
-  /* ---------- 2. Storage ---------- */
+  /* ---------- 2. Server, account and storage ---------- */
 
-  var STORAGE_KEY = "story-forge:v1";
+  // Talks to the Story Forge server (the files in /api).
+  function api(path, method, data) {
+    return fetch("/api/" + path, {
+      method: method || "GET",
+      credentials: "same-origin",
+      headers: data ? { "Content-Type": "application/json" } : undefined,
+      body: data ? JSON.stringify(data) : undefined
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (!r.ok) {
+          var err = new Error(body.error || "Something went wrong. Please try again.");
+          err.status = r.status;
+          err.body = body;
+          throw err;
+        }
+        return body;
+      });
+    });
+  }
 
-  function loadStories() {
+  var currentUser = null; // { email, plan, aiUsesLeft, freeAiLimit } when logged in
+  var stories = [];
+
+  // Stories made before accounts existed were kept only in this browser.
+  var OLD_STORAGE_KEY = "story-forge:v1";
+
+  function oldLocalStories() {
     try {
-      var raw = localStorage.getItem(STORAGE_KEY);
-      var data = raw ? JSON.parse(raw) : [];
+      var data = JSON.parse(localStorage.getItem(OLD_STORAGE_KEY) || "[]");
       return Array.isArray(data) ? data : [];
     } catch (e) {
       return [];
     }
   }
 
-  function saveStories() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(stories));
-      return true;
-    } catch (e) {
-      toast("Couldn't save. Your browser may be blocking storage.");
-      return false;
-    }
+  // After logging in: fetch this account's stories. If the account is empty
+  // but this browser has stories from before accounts, bring them along once.
+  function loadAccountStories() {
+    return api("stories").then(function (data) {
+      stories = Array.isArray(data.stories) ? data.stories : [];
+      var old = oldLocalStories();
+      if (stories.length === 0 && old.length) {
+        stories = old;
+        return pushStories().then(function () {
+          try { localStorage.removeItem(OLD_STORAGE_KEY); } catch (e) { /* ignore */ }
+          toast("Moved " + plural(old.length, "story", "stories") + " from this browser into your account.");
+        });
+      }
+    });
   }
 
-  var stories = loadStories();
+  var saveTimer = null;
+  var saving = Promise.resolve();
+
+  function pushStories() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    var snapshot = JSON.parse(JSON.stringify(stories));
+    saving = saving.then(function () {
+      return api("stories", "PUT", { stories: snapshot });
+    }).catch(function (err) {
+      if (err.status === 401) { toast("You've been logged out. Log in again to keep saving."); return; }
+      toast("Couldn't save to your account. Check your connection; we'll retry on your next change.");
+    });
+    return saving;
+  }
+
+  // Saves are grouped together and sent a moment after the last change.
+  function saveStories() {
+    if (!currentUser) return false;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(pushStories, 800);
+    return true;
+  }
+
+  function flushSaves() {
+    return saveTimer ? pushStories() : saving;
+  }
+
+  // If the tab closes with a save still waiting, send it on the way out.
+  window.addEventListener("pagehide", function () {
+    if (!saveTimer || !currentUser) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    fetch("/api/stories", { method: "PUT", keepalive: true, credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stories: stories }) });
+  });
 
   function newId() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -486,23 +550,294 @@
           next ? el("a", { class: "btn btn-quiet btn-small", href: "#/story/" + story.id + "/part/" + next.id }, "Next →") : null,
           el("button", { class: "btn btn-danger btn-small", type: "button", onclick: deletePart }, "Delete part")
         )
+      ),
+      professorPanel(story, part)
+    );
+  }
+
+  /* ---------- The writing professor ---------- */
+
+  // Turns the professor's reply into safe page elements. Supports only
+  // paragraphs, "- " bullet lines and **bold**; everything else stays plain text.
+  function richText(text) {
+    var box = el("div", { class: "prof-reply" });
+    var list = null;
+    function inline(line) {
+      return line.split(/(\*\*[^*]+\*\*)/).filter(Boolean).map(function (bit) {
+        return /^\*\*[^*]+\*\*$/.test(bit) ? el("strong", null, bit.slice(2, -2)) : document.createTextNode(bit);
+      });
+    }
+    String(text).split(/\n/).forEach(function (raw) {
+      var line = raw.trim();
+      if (!line) { list = null; return; }
+      if (/^[-*•]\s+/.test(line)) {
+        if (!list) { list = el("ul"); box.appendChild(list); }
+        list.appendChild(el("li", null, inline(line.replace(/^[-*•]\s+/, ""))));
+        return;
+      }
+      list = null;
+      box.appendChild(el("p", null, inline(line.replace(/^#+\s*/, ""))));
+    });
+    return box;
+  }
+
+  function usesNote() {
+    if (!currentUser) return "";
+    if (currentUser.plan === "pro") return "Pro: unlimited sessions.";
+    return plural(currentUser.aiUsesLeft, "free session") + " left.";
+  }
+
+  function professorPanel(story, part) {
+    var output = el("div", { class: "prof-output", "aria-live": "polite" });
+    var note = el("span", { class: "small muted" }, usesNote());
+    var question = el("input", { type: "text", maxlength: 1000, "aria-label": "Your question for the professor",
+      placeholder: "Ask anything, e.g. “Does my opening hook the reader?”" });
+    var buttons = [];
+
+    function busy(on) {
+      buttons.forEach(function (b) { b.disabled = on; });
+      question.disabled = on;
+    }
+
+    function ask(mode) {
+      if (mode === "ask" && !question.value.trim()) { question.focus(); return; }
+      busy(true);
+      output.replaceChildren(el("p", { class: "muted prof-thinking" }, "The professor is reading…"));
+      var beat = FLOW.filter(function (b) { return b.id === part.beat; })[0];
+      api("coach", "POST", {
+        mode: mode,
+        question: question.value.trim(),
+        story: { title: story.title, form: story.form, status: story.status, logline: story.logline },
+        part: { title: part.title, beat: beat ? beat.name : "", summary: part.summary, text: part.text },
+        outline: story.parts.map(function (p) { return (p.title || "Untitled part") + (p.summary ? ": " + p.summary : ""); })
+      }).then(function (data) {
+        currentUser = data.user || currentUser;
+        note.textContent = usesNote();
+        output.replaceChildren(richText(data.reply));
+        if (mode === "ask") question.value = "";
+      }).catch(function (err) {
+        output.replaceChildren(el("div", { class: "hint" }, err.message,
+          err.body && err.body.needsUpgrade
+            ? el("p", { style: "margin: 10px 0 0" }, el("a", { class: "btn btn-small", href: "#/account" }, "See Pro"))
+            : null));
+      }).then(function () { busy(false); });
+    }
+
+    function button(label, mode, quiet) {
+      var b = el("button", { class: "btn btn-small" + (quiet ? " btn-quiet" : ""), type: "button",
+        onclick: function () { ask(mode); } }, label);
+      buttons.push(b);
+      return b;
+    }
+
+    return el("section", { class: "card professor", "aria-label": "Writing professor" },
+      el("div", { class: "row spread" },
+        el("h2", { style: "margin: 0" }, "Your writing professor"),
+        note
+      ),
+      el("p", { class: "small muted", style: "margin: 4px 0 12px" },
+        "Feedback and questions about your writing. The professor coaches; the words stay yours."),
+      el("div", { class: "row", style: "gap: 8px" },
+        button("Get feedback on this part", "feedback"),
+        button("I'm stuck: what next?", "next", true)
+      ),
+      el("form", { class: "row", style: "gap: 8px; margin-top: 10px",
+          onsubmit: function (e) { e.preventDefault(); ask("ask"); } },
+        el("div", { class: "grow" }, question),
+        (function () { var b = el("button", { class: "btn btn-small btn-quiet", type: "submit" }, "Ask"); buttons.push(b); return b; })()
+      ),
+      output
+    );
+  }
+
+  /* ---------- Homepage, log in and account ---------- */
+
+  function landingView() {
+    function feature(title, text) {
+      return el("div", { class: "card feature" }, el("h3", null, title), el("p", null, text));
+    }
+    return el("div", { class: "landing" },
+      el("section", { class: "hero" },
+        el("p", { class: "eyebrow" }, "For students, first-time novelists and everyone with a drawer full of drafts"),
+        el("h1", null, "Write the story only you can write, with a professor in your corner."),
+        el("p", { class: "lede" },
+          "Story Forge keeps every story, chapter and idea in one calm place, shows you the shape your story is taking, " +
+          "and gives you a writing professor who reads your work and coaches you through it, any hour of the day."),
+        el("div", { class: "row", style: "gap: 10px; justify-content: center" },
+          el("a", { class: "btn", href: "#/signup" }, "Start writing free"),
+          el("a", { class: "btn btn-quiet", href: "#/login" }, "Log in")
+        )
+      ),
+      el("section", { class: "feature-grid" },
+        feature("A professor, not a ghostwriter",
+          "Ask for feedback on a chapter, get unstuck when you don't know what happens next, or ask any question about your draft. " +
+          "It points out what's working and asks the questions a good teacher would. It never writes your story for you, so your work stays yours."),
+        feature("See your story's shape",
+          "Mark each part as the opening, the change, rising trouble, the turning point or the resolution, and Story Forge shows you which step is still missing."),
+        feature("Everything in one place",
+          "A library of every story with stages from Idea to Finished, tags, search, and parts you can reorder as the plot shifts."),
+        feature("Saved to your account",
+          "Log in from any computer and your stories are there. Download a backup whenever you like.")
+      ),
+      el("section", { class: "pricing" },
+        el("h2", null, "Simple pricing"),
+        el("div", { class: "price-grid" },
+          el("div", { class: "card price" },
+            el("h3", null, "Free"),
+            el("p", { class: "amount" }, "$0"),
+            el("ul", null,
+              el("li", null, "Unlimited stories and parts"),
+              el("li", null, "Story shape guide"),
+              el("li", null, "5 sessions with the writing professor")),
+            el("a", { class: "btn btn-quiet", href: "#/signup" }, "Create a free account")
+          ),
+          el("div", { class: "card price featured" },
+            el("h3", null, "Pro"),
+            el("p", { class: "amount" }, "$5", el("span", null, " / month")),
+            el("ul", null,
+              el("li", null, "Everything in Free"),
+              el("li", null, "Unlimited sessions with the writing professor"),
+              el("li", null, "Cancel anytime")),
+            el("a", { class: "btn", href: "#/signup" }, "Start free, upgrade anytime")
+          )
+        ),
+        el("p", { class: "small muted", style: "text-align: center" },
+          "Less than a single tutoring session a month, for a coach that's there every time you sit down to write.")
       )
+    );
+  }
+
+  function authView(mode) {
+    var isSignup = mode === "signup";
+    var email = el("input", { type: "email", name: "email", autocomplete: "email", required: true });
+    var password = el("input", { type: "password", name: "password", required: true, minlength: isSignup ? 8 : null,
+      autocomplete: isSignup ? "new-password" : "current-password" });
+    var error = el("p", { class: "form-error", role: "alert" });
+    var submit = el("button", { class: "btn", type: "submit" }, isSignup ? "Create account" : "Log in");
+
+    function onSubmit(e) {
+      e.preventDefault();
+      error.textContent = "";
+      submit.disabled = true;
+      api(isSignup ? "signup" : "login", "POST", { email: email.value, password: password.value })
+        .then(function (data) {
+          currentUser = data.user;
+          return loadAccountStories();
+        })
+        .then(function () {
+          renderNav();
+          location.hash = "#/library";
+        })
+        .catch(function (err) {
+          error.textContent = err.message;
+          submit.disabled = false;
+        });
+    }
+
+    setTimeout(function () { email.focus(); }, 0);
+    return el("div", { class: "auth" },
+      el("form", { class: "card panel", onsubmit: onSubmit },
+        el("h1", null, isSignup ? "Create your account" : "Welcome back"),
+        el("label", { class: "field" }, el("span", null, "Email"), email),
+        el("label", { class: "field" }, el("span", null, isSignup ? "Password (at least 8 characters)" : "Password"), password),
+        error,
+        submit,
+        el("p", { class: "small muted", style: "margin: 14px 0 0" },
+          isSignup ? "Already have an account? " : "New to Story Forge? ",
+          el("a", { href: isSignup ? "#/login" : "#/signup" }, isSignup ? "Log in" : "Create a free account"))
+      )
+    );
+  }
+
+  function accountView() {
+    var pro = currentUser.plan === "pro";
+    var upgrade = el("button", { class: "btn", type: "button", onclick: function () {
+      upgrade.disabled = true;
+      upgrade.textContent = "Opening checkout…";
+      api("checkout", "POST").then(function (data) {
+        location.href = data.url;
+      }).catch(function (err) {
+        toast(err.message);
+        upgrade.disabled = false;
+        upgrade.textContent = "Upgrade to Pro: $5/month";
+      });
+    } }, "Upgrade to Pro: $5/month");
+
+    return el("div", { class: "auth" },
+      el("a", { class: "back", href: "#/library" }, "← Library"),
+      el("div", { class: "card panel" },
+        el("h1", null, "Your account"),
+        el("p", null, el("strong", null, "Email: "), currentUser.email),
+        el("p", null, el("strong", null, "Plan: "), pro ? "Pro" : "Free",
+          pro ? el("span", { class: "pill status", style: "margin-left: 8px" }, "Unlimited professor") : null),
+        pro
+          ? el("p", { class: "muted" }, "Thanks for supporting Story Forge. Your writing professor is unlimited.")
+          : el("div", null,
+              el("p", { class: "muted" }, "You have " + plural(currentUser.aiUsesLeft, "free session") +
+                " with the writing professor left. Pro makes it unlimited."),
+              upgrade,
+              el("p", { class: "small muted", style: "margin-top: 10px" }, "Secure checkout by Stripe."))
+      )
+    );
+  }
+
+  function logOut() {
+    flushSaves().then(function () { return api("logout", "POST"); }).catch(function () {}).then(function () {
+      currentUser = null;
+      stories = [];
+      renderNav();
+      location.hash = "#/";
+      route();
+    });
+  }
+
+  function renderNav() {
+    var nav = document.getElementById("nav");
+    if (!currentUser) {
+      nav.replaceChildren(
+        el("a", { class: "btn btn-quiet", href: "#/login" }, "Log in"),
+        el("a", { class: "btn", href: "#/signup" }, "Sign up")
+      );
+      return;
+    }
+    var fileInput = el("input", { type: "file", accept: "application/json", hidden: true,
+      onchange: function (e) { importBackup(e.target); } });
+    nav.replaceChildren(
+      el("a", { class: "btn btn-quiet", href: "#/library" }, "Library"),
+      el("button", { type: "button", class: "btn btn-quiet", title: "Save a backup copy of all your stories",
+        onclick: exportBackup }, "Back up"),
+      el("label", { class: "btn btn-quiet", title: "Load stories from a backup file" }, "Restore", fileInput),
+      el("a", { class: "btn btn-quiet", href: "#/account" }, currentUser.plan === "pro" ? "Account · Pro" : "Account"),
+      el("button", { type: "button", class: "btn btn-quiet", onclick: logOut }, "Log out")
     );
   }
 
   function notFound() {
     return el("div", { class: "empty" },
       el("h2", null, "That page couldn't be found"),
-      el("p", null, el("a", { href: "#/" }, "Return to your library"))
+      el("p", null, el("a", { href: "#/library" }, "Return to your library"))
     );
   }
 
   /* ---------- 5. Router ---------- */
 
   function route() {
+    document.title = "Story Forge";
     var parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-    if (parts.length === 0) return show(libraryView());
-    if (parts[0] === "story") {
+    var page = parts[0] || "";
+
+    if (page === "home") return show(landingView());
+    if (!currentUser) {
+      if (page === "") return show(landingView());
+      if (page === "signup") return show(authView("signup"));
+      if (page === "login") return show(authView("login"));
+      location.hash = "#/login"; // everything else needs an account
+      return;
+    }
+
+    if (page === "" || page === "library" || page === "login" || page === "signup") return show(libraryView());
+    if (page === "account") return show(accountView());
+    if (page === "story") {
       var story = findStory(parts[1]);
       if (!story) return show(notFound());
       if (parts[2] === "part") {
@@ -515,14 +850,11 @@
     show(notFound());
   }
 
-  window.addEventListener("hashchange", function () {
-    document.title = "Story Forge";
-    route();
-  });
+  window.addEventListener("hashchange", route);
 
   /* ---------- Backup and restore ---------- */
 
-  document.getElementById("export-btn").addEventListener("click", function () {
+  function exportBackup() {
     var blob = new Blob([JSON.stringify({ app: "story-forge", version: 1, stories: stories }, null, 2)],
       { type: "application/json" });
     var link = el("a", { href: URL.createObjectURL(blob),
@@ -531,10 +863,10 @@
     link.click();
     link.remove();
     toast("Backup saved to your downloads.");
-  });
+  }
 
-  document.getElementById("import-input").addEventListener("change", function (e) {
-    var file = e.target.files[0];
+  function importBackup(input) {
+    var file = input.files[0];
     if (!file) return;
     var reader = new FileReader();
     reader.onload = function () {
@@ -568,10 +900,45 @@
       } catch (err) {
         toast("That file doesn't look like a Story Forge backup.");
       }
-      e.target.value = "";
+      input.value = "";
     };
     reader.readAsText(file);
-  });
+  }
 
-  route();
+  /* ---------- Starting up ---------- */
+
+  // Coming back from Stripe checkout: confirm the payment, then tidy the address bar.
+  function handleCheckoutReturn() {
+    var params = new URLSearchParams(location.search);
+    var result = params.get("checkout");
+    if (!result) return Promise.resolve();
+    history.replaceState(null, "", location.pathname + location.hash);
+    if (result !== "success" || !currentUser) {
+      if (result === "cancelled") toast("Checkout cancelled. You haven't been charged.");
+      return Promise.resolve();
+    }
+    return api("confirm", "POST", { sessionId: params.get("session_id") }).then(function (data) {
+      currentUser = data.user;
+      toast("Welcome to Pro! Your writing professor is now unlimited.");
+    }).catch(function (err) { toast(err.message); });
+  }
+
+  function start() {
+    app.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+    api("me")
+      .then(function (data) {
+        currentUser = data.user;
+        return currentUser ? loadAccountStories() : null;
+      })
+      .then(handleCheckoutReturn)
+      .catch(function () {
+        toast("Couldn't reach Story Forge. Check your connection and refresh.");
+      })
+      .then(function () {
+        renderNav();
+        route();
+      });
+  }
+
+  start();
 })();
